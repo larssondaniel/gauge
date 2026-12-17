@@ -17,6 +17,12 @@ oura_vo2_max(day PK, vo2_max); oura_cardio_age(day PK, vascular_age)
 oura_rest_mode(id PK, start_day, end_day, start_time, end_time)
 oura_tags(id PK, start_day, end_day, start_time, end_time, tag_type_code, comment, custom_name)
 oura_workouts(id PK, day, activity, calories, distance, start_datetime, end_datetime, intensity, label, source)
+dial_sessions(key PK, date, start_local, tz_offset, duration_min, name, notes, program, program_version, version_name, slot, block_started, block_week, phase [cut|maintain|bulk], phase_week, pr_count, exercises_n, sets_n, volume_lb)
+dial_session_exercises(session_key, idx, date, exercise, superset, planned_sets, planned_reps, planned_rpe, planned_rest_s, planned_note)
+dial_sets(session_key, set_idx, date, exercise, exercise_idx, n, weight_lb, reps, type [working|warmup|failure|excluded], is_drop, is_partials, time_local HH:MM:SS, e1rm_lb, counted, pr)
+dial_session_muscles(session_key, exercise_idx, date, exercise, muscle, effective_sets)
+dial_exercises(name PK, primary_muscle, muscles JSON, notes, key_lift)
+Dial semantics: date = local day the session started; weights are lb; counted = 1 for sets that count toward volume (sets_n and volume_lb use them); e1rm_lb is Dial's effort-adjusted estimate, null for warmups, excluded sets and drop portions; effective_sets are fractional sets per muscle, so weekly sets per muscle = SUM(effective_sets). To pair a session with the night after it, join oura.day = date(dial.date, '+1 day').
 Row D semantics: mf_daily = food logged/weigh-in on D; oura_sleep.day = wake-up date (night ending morning of D). Join intake to the following night with oura.day = date(mf.date, '+1 day'). Use json_extract() for JSON columns.`;
 
 const FORBIDDEN = /\b(attach|detach|pragma|insert|update|delete|drop|alter|create|vacuum|reindex|begin|commit|rollback|savepoint|release|load_extension)\b/i;

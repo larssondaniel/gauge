@@ -1,10 +1,11 @@
 /**
- * Gauge: read-only MCP server over Oura and MacroFactor data.
+ * Gauge: read-only MCP server over Oura, MacroFactor and Dial data.
  *
  * Routes
  *   /mcp                 MCP endpoint (Streamable HTTP), OAuth-protected
  *   /authorize /token /register /callback   connector OAuth, Oura as the login
  *   /.well-known/*       OAuth discovery (served by the library)
+ *   /ingest/*            uploads from the phone, UPLOAD_TOKEN bearer (MacroFactor files and snapshots, Dial pushes)
  *   /admin/*             operator endpoints, ADMIN_TOKEN bearer (sync, backfill, status)
  *   /privacy /terms /    static pages
  */
@@ -20,6 +21,8 @@ import { backfillStep, getState, incrementalSync, ouraSummary } from "./oura/syn
 import { ingestExport, IngestError } from "./mf/ingest.js";
 import { ingestSnapshot } from "./mf/snapshot.js";
 import { SnapshotError } from "./parsers/snapshot.js";
+import { ingestDial } from "./dial/ingest.js";
+import { DialPayloadError } from "./parsers/dial.js";
 
 const mcpApiHandler = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext & { props: GrantProps }): Promise<Response> {
@@ -37,6 +40,7 @@ const defaultHandler = {
     if (path.startsWith("/admin/")) return admin(request, env, ctx, path);
     if (path === "/ingest/export") return ingestExportRoute(request, env);
     if (path === "/ingest/daily") return ingestDailyRoute(request, env);
+    if (path === "/ingest/dial") return ingestDialRoute(request, env);
     if (path === "/privacy") return page("Privacy", PRIVACY);
     if (path === "/terms") return page("Terms", TERMS);
     if (path === "/" || path === "") return page("Gauge", HOME);
@@ -102,6 +106,26 @@ async function ingestDailyRoute(request: Request, env: Env): Promise<Response> {
   } catch (e) {
     if (e instanceof SnapshotError) return line(`Not ingested: ${e.message}`, 422);
     return line(`Not ingested: server error (${e instanceof Error ? e.message : String(e)})`, 500);
+  }
+}
+
+/** POST /ingest/dial: the Dial app's push (D-029). Same bearer token; the reply is JSON the app acts on. */
+async function ingestDialRoute(request: Request, env: Env): Promise<Response> {
+  const reply = (body: Record<string, unknown>, status = 200) => Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
+  if (request.method !== "POST") return reply({ ok: false, message: "POST a Dial push" }, 405);
+  const auth = request.headers.get("Authorization") ?? "";
+  if (!env.UPLOAD_TOKEN || !auth.startsWith("Bearer ") || !timingSafeEqual(auth.slice(7), env.UPLOAD_TOKEN)) return reply({ ok: false, message: "Unauthorized" }, 401);
+  let payload: unknown;
+  try {
+    payload = await request.json();
+  } catch {
+    return reply({ ok: false, message: "Not ingested: body is not JSON" }, 400);
+  }
+  try {
+    return reply({ ...(await ingestDial(env, payload)) });
+  } catch (e) {
+    if (e instanceof DialPayloadError) return reply({ ok: false, message: `Not ingested: ${e.message}` }, 422);
+    return reply({ ok: false, message: `Not ingested: server error (${e instanceof Error ? e.message : String(e)})` }, 500);
   }
 }
 
@@ -192,6 +216,6 @@ export default {
   },
 };
 
-const HOME = `<h1>Gauge</h1><p>A private, read-only data connector for one person's Oura and MacroFactor data. There is nothing to see here without an authorised client.</p><p><a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></p>`;
-const PRIVACY = `<h1>Privacy</h1><p>Gauge is a single-user service. It stores one person's health data (Oura ring metrics and MacroFactor nutrition exports) on Cloudflare, for that person's own use through Claude. No one else's data is collected. Request and response bodies are not logged. OAuth tokens are stored encrypted. All stored data can be deleted by the owner with a single command.</p>`;
+const HOME = `<h1>Gauge</h1><p>A private, read-only data connector for one person's Oura, MacroFactor and Dial data. There is nothing to see here without an authorised client.</p><p><a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></p>`;
+const PRIVACY = `<h1>Privacy</h1><p>Gauge is a single-user service. It stores one person's health data (Oura ring metrics, MacroFactor nutrition exports and the Dial training log) on Cloudflare, for that person's own use through Claude. No one else's data is collected. Request and response bodies are not logged. OAuth tokens are stored encrypted. All stored data can be deleted by the owner with a single command.</p>`;
 const TERMS = `<h1>Terms</h1><p>Gauge is operated by its owner for personal use only. It is not offered to the public and provides no warranty. Access is limited to the owner's Oura account.</p>`;
