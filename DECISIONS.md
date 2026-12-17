@@ -216,6 +216,25 @@ Also seen in the answers: restaurant Quick Adds carry no sodium (a logging conve
 The Gauge Nightly shortcut was shared once by iCloud link to read its identifiers; the link embeds the upload token and cannot be deleted. Daniel chose to keep the token: the link is unguessable, and the token only allows posting to `/ingest/*`. Rotation path if ever needed: new `UPLOAD_TOKEN` secret, `npm run shortcuts`, reinstall Nightly and Upload, paste the token into Gauge Morning's header. The weekly Quick Export is a repeating Monday reminder; staleness notes in `get_status` and `get_daily` are the backstop.
 **Status:** accepted (Daniel, 2026-09-30)
 
+## D-029 · 2026-12-16 · Dial: the app pushes; the server tells it what is missing
+
+**Spec:** "Next source: Dial". Dial exposes an App Intent returning JSON from a `since` date; the nightly 23:55 Shortcut calls it and posts a rolling 14-day window that the server replaces wholesale, so Dial never knows the server exists.
+**Decision:** `POST /ingest/dial` takes a push with a manifest of every completed session as `{ key, hash }`, hashes of the plan and the exercise list, and any of those parts in full. The reply lists the session keys the server lacks or holds under another hash, and whether it wants the plan and the exercises; the sender posts those next, at most 20 sessions a push. Sessions the manifest no longer lists are removed, unless that would remove more than a quarter of what is stored (and more than five), in which case nothing is removed until a push says `force_deletes`. The contract is the header of `src/parsers/dial.ts`. Intended sender: the Dial app itself, when a workout is finished or edited and when it comes to the foreground, with the endpoint and token set on Daniel's phone only.
+**Why:** A fixed 14-day window misses what changes older sessions: renaming or merging an exercise, adjusting an exercise's muscle contributions, an edit synced from another device. Hashes cover all of those, and make the backfill the same path as an ordinary push. Pushing from the app lands a session when it is finished and does not depend on the Shortcut run. The endpoint does not care who posts: the Shortcut route in the spec can still drive it with an App Intent that produces the same payload, so that route stays possible. The hold on large removals is for a reinstalled phone that has not finished syncing from iCloud. Session identity is the start instant, because Dial sessions have no stable id of their own. Nothing raw is kept in KV: the phone holds the record and can send any of it again.
+**Status:** accepted (Daniel, 2026-12-16: "Keep the app push")
+
+## D-030 · 2026-12-16 · Dial: what is stored and how it is served
+
+- **Dial's own numbers.** e1RM, which sets count toward volume, and effective sets per muscle arrive computed by Dial and are stored as sent (the spec's "stores Dial's own e1RM", extended to the rest). The server only sums: `sets_n` and `volume_lb` over counted sets, weekly sets per muscle as the sum of effective sets.
+- **The plan a session ran on.** Each exercise in a session carries the template's working sets, rep range, target RPE and rest as written when the session was first sent. A later push of the same session never replaces a stored plan, so editing a template does not rewrite what past sessions were aiming for. Sessions sent for the first time long after the fact (the backfill) carry whatever plan Dial sends for them.
+- **Tables.** `dial_sessions`, `dial_session_exercises`, `dial_sets`, `dial_session_muscles`, `dial_exercises`, all open to `query`; `dial_pushes` is the log. The program, phases, blocks and versions are kept as one JSON value in `sync_state` and served by `get_program`.
+- **Tools.** `get_workouts` (one row per session), `get_workout` (sets, plan and result, muscles for one date), `get_exercise_history`, `get_program`. `get_weekly` gains sessions, sets, effective sets for each of Dial's 15 muscles, and each key lift's best e1RM of the week with its change from the latest earlier week that has the lift. `get_daily` gains the `training` group. `sources` gains `dial` and `all`, and `all` is the default for both; `both` still means Oura and MacroFactor.
+- **Units.** Stored in lb as Dial stores them; shown in the unit Dial is set to, or the `unit` a call asks for.
+- **Rest between sets** is measured by the clock, since the sets of a superset alternate between exercises.
+- **Not sent:** volume ranges per muscle (Daniel, 2026-12-16), bodyweight and heart rate (MacroFactor and Oura have them), templates outside the active program, sessions in progress.
+- **Tests** run ingest and every Dial tool against the real migrations on Node's built-in SQLite (`test/helpers/d1.ts`), with synthetic sessions.
+**Status:** proposed
+
 ---
 
 ## Fact checks · 2026-09-29

@@ -15,6 +15,7 @@ import { snapshotSummary } from "../mf/snapshot.js";
 import { DEFAULT_WINDOWS } from "./derived.js";
 import { QUERY_SCHEMA, QueryError } from "./schema.js";
 import { DERIVED_COLUMNS, derivedRows, events, runQuery, sleepDetail, weeklyRows } from "./tools2.js";
+import { DIAL_DEFAULT_GROUPS, DIAL_GROUPS, dialNote, dialRow, dialSummary, dialUnit, exerciseHistory, loadDialDays, programText, workoutDetail, workoutsList } from "../dial/read.js";
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
 const MAX_DAY_ROWS = 400;
@@ -36,9 +37,12 @@ const WINDOW_FIELDS = {
   baseline_days: z.number().int().min(7).max(120).default(DEFAULT_WINDOWS.baselineDays).describe("Baseline window ending the day before the recent window (days)"),
 };
 
+const SOURCES = z.enum(["oura", "mf", "dial", "both", "all"]).default("all").describe("oura, mf (MacroFactor), dial (training), both (oura + mf), or all");
+const UNIT = z.enum(["lb", "kg"]).optional().describe("Weight unit (default: the unit Dial is set to)");
+
 const DAILY_SCHEMA = z.object({
   ...RANGE_FIELDS,
-  sources: z.enum(["oura", "mf", "both"]).default("both"),
+  sources: SOURCES,
   fields: z.string().optional().describe("Column names and/or groups, comma-separated"),
   align: z.enum(["calendar", "intake_to_night"]).default("calendar"),
   granularity: z.enum(["auto", "day", "week"]).default("auto"),
@@ -59,7 +63,7 @@ type CheckinArgs = z.infer<typeof CHECKIN_SCHEMA>;
 const WEEKLY_SCHEMA = z.object({
   ...RANGE_FIELDS,
   week_start: z.enum(["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]).optional().describe("Weekday weeks start on (default: server config, the MacroFactor check-in day)"),
-  sources: z.enum(["oura", "mf", "both"]).default("both"),
+  sources: SOURCES,
   steps_threshold: z.number().int().positive().optional().describe("Counts days at or above this many steps"),
   steps_source: z.enum(["oura", "health"]).default("oura").describe("Which step count the step columns use"),
   ...WINDOW_FIELDS,
@@ -69,17 +73,30 @@ const SLEEP_SCHEMA = z.object({ ...RANGE_FIELDS, include_series: z.boolean().def
 type SleepArgs = z.infer<typeof SLEEP_SCHEMA>;
 const EVENTS_SCHEMA = z.object({ ...RANGE_FIELDS });
 type EventsArgs = z.infer<typeof EVENTS_SCHEMA>;
+const WORKOUTS_SCHEMA = z.object({ ...RANGE_FIELDS, unit: UNIT });
+type WorkoutsArgs = z.infer<typeof WORKOUTS_SCHEMA>;
+const WORKOUT_SCHEMA = z.object({ date: z.string().optional().describe("Local date of the session, YYYY-MM-DD (default: the latest session)"), unit: UNIT });
+type WorkoutArgs = z.infer<typeof WORKOUT_SCHEMA>;
+const EXERCISE_SCHEMA = z.object({
+  exercise: z.string().min(2).max(120).describe("Exercise name as Dial has it, or words from it"),
+  start: RANGE_FIELDS.start,
+  end: RANGE_FIELDS.end,
+  last_n_days: z.number().int().min(1).max(3650).optional().describe("Alternative to start/end; ends today"),
+  include_sets: z.boolean().default(false).describe("Adds every set, warmups included"),
+  unit: UNIT,
+});
+type ExerciseArgs = z.infer<typeof EXERCISE_SCHEMA>;
 const QUERY_SCHEMA_Z = z.object({ sql: z.string().min(6).max(4000).describe("One SELECT statement (SQLite dialect)") });
 
 export function buildServer(env: Env, _props: GrantProps): McpServer {
-  const server = new McpServer({ name: "gauge", version: "0.2.0" });
+  const server = new McpServer({ name: "gauge", version: "0.3.0" });
 
   server.registerTool(
     "get_status",
     {
       title: "Data status",
       description:
-        "Coverage and freshness of every source. Per source: first and last day with data, data-through date, last Oura sync or MacroFactor export time, backfill progress, last error, missing days in the last 30, recent uploads. Call this first when data looks stale or a range comes back empty. No parameters.",
+        "Coverage and freshness of every source. Per source: first and last day with data, data-through date, last Oura sync, MacroFactor export or Dial push time, backfill progress, last error, missing days in the last 30, recent uploads. Call this first when data looks stale or a range comes back empty. No parameters.",
       inputSchema: z.object({}),
       annotations: READ_ONLY,
     },
@@ -91,11 +108,11 @@ export function buildServer(env: Env, _props: GrantProps): McpServer {
     {
       title: "Daily table",
       description: [
-        "One row per local calendar day, MacroFactor and Oura joined. Default output is CSV with '#' note lines first (freshness per source, alignment, missing days); units are in the column names (lb, kcal, g, mg, min, ms, bpm, °C deviation).",
+        "One row per local calendar day, MacroFactor, Oura and Dial joined. Default output is CSV with '#' note lines first (freshness per source, alignment, missing days); units are in the column names (lb, kcal, g, mg, min, ms, bpm, °C deviation).",
         "Row D means: MacroFactor intake and targets = food logged on D; scale weight = weigh-in the morning of D; trend weight and expenditure = the app's values for D. Oura sleep/HRV/lowest HR/readiness = the main sleep that ENDED on the morning of D (Oura's own day); steps/activity/stress = during D.",
         "align=intake_to_night shifts the Oura night columns back one day so row D pairs D's intake with the night that FOLLOWED it (use for alcohol, late meals, sodium vs sleep/HRV).",
         "Range: start and end (ISO dates, inclusive) or last_n_days (default 14). Over 120 days rows become weekly means unless granularity=day (max 400 day rows).",
-        "fields: comma-separated column names and/or groups. MacroFactor groups: weight (trend, scale, expenditure), intake (kcal, protein, carbs, fat, fiber, alcohol, sodium), targets, mf_extra (steps_mf, steps_health, water, caffeine, sugars, sat fat, potassium), mf_flags (fasting, partial_logging, provisional). Oura groups: recovery, sleep, activity, stress, flags, readiness_contributors, sleep_contributors, spo2, cardio. 'all' = everything. Default = weight, intake, targets, mf_flags, recovery, sleep, activity, stress, flags. Fewer fields = fewer tokens.",
+        "fields: comma-separated column names and/or groups. MacroFactor groups: weight (trend, scale, expenditure), intake (kcal, protein, carbs, fat, fiber, alcohol, sodium), targets, mf_extra (steps_mf, steps_health, water, caffeine, sugars, sat fat, potassium), mf_flags (fasting, partial_logging, provisional). Oura groups: recovery, sleep, activity, stress, flags, readiness_contributors, sleep_contributors, spo2, cardio. Dial group: training (train_session = the session's name, train_start local HH:MM, train_min, train_sets = sets counted toward volume, train_prs; empty on days without a session; get_workout has the sets). 'all' = everything. Default = weight, intake, targets, mf_flags, recovery, sleep, activity, stress, flags, training. Fewer fields = fewer tokens.",
         "Missing values are empty cells, never filled. targets_source=checkin means the day's targets came from MacroFactor's check-in history rather than the export. provisional=1 marks days known only from the phone's nightly snapshot. steps = Oura (the plan's source of truth); steps_mf = MacroFactor's import; steps_health = iPhone via the morning snapshot. oura_utc_offset and tz_change show travel days; split_night marks two main sleeps merged; rest_mode marks Oura rest-mode days.",
       ].join(" "),
       inputSchema: DAILY_SCHEMA,
@@ -134,7 +151,8 @@ export function buildServer(env: Env, _props: GrantProps): McpServer {
       title: "Weekly summary",
       description: [
         "One row per week (weeks start on the MacroFactor check-in weekday unless week_start is given), sources joined. Columns: days_n; MacroFactor: days_logged, weighins_n, kcal/protein/carbs/fat/fiber/sodium means over logged days, alcohol_g_total and drinking_days, expenditure_mean, energy_balance_mean (kcal - expenditure), target adherence (target_kcal_mean, dev_kcal_mean, dev_pct_mean, days_over_target, days_under_target), partial_logging_days, provisional_days, trend_start_lb, trend_end_lb, trend_change_lb, trend_change_pct_wk, scale_mean_lb;",
-        "Oura: nights_n, readiness_mean and readiness_min, hrv_mean, hrv_dev_pct (7-day mean at week end vs the 30-day baseline before it, rest-mode days excluded, null under 14 baseline days), hrv_base_n, lowhr_mean, lowhr_dev_pct, sleep_mean_min, sleep_efficiency_mean, temp_dev_mean_c, steps_mean, steps_min, days_steps_ge_<threshold> when steps_threshold is passed, rest_mode_days, tz_changes.",
+        "Oura: nights_n, readiness_mean and readiness_min, hrv_mean, hrv_dev_pct (7-day mean at week end vs the 30-day baseline before it, rest-mode days excluded, null under 14 baseline days), hrv_base_n, lowhr_mean, lowhr_dev_pct, sleep_mean_min, sleep_efficiency_mean, temp_dev_mean_c, steps_mean, steps_min, days_steps_ge_<threshold> when steps_threshold is passed, rest_mode_days, tz_changes;",
+        "Dial: sessions_n, train_min_total, sets_n (sets counted toward volume), sets_<muscle> for each of Dial's 15 muscles (effective sets: fractional, an exercise gives part of a set to muscles it works indirectly, so these run higher than counts of direct sets), and for each key lift <lift>_e1rm_<unit> (the week's best effort-adjusted estimate, empty when the lift was not trained) and <lift>_e1rm_chg_pct (against the latest earlier week with the lift).",
         "Range via start/end or last_n_days (default 56). Use for check-in reviews, phase comparisons, and 'is the bulk on rate' questions; the rate itself is judged against the plan, not here.",
       ].join(" "),
       inputSchema: WEEKLY_SCHEMA,
@@ -167,6 +185,54 @@ export function buildServer(env: Env, _props: GrantProps): McpServer {
   );
 
   server.registerTool(
+    "get_workouts",
+    {
+      title: "Training sessions",
+      description:
+        "Dial training sessions in the range, one row each: date, local start, minutes, session name, program, program version, slot in the rotation, block_week (week of the current run of the program), phase (cut, maintain, bulk) and phase_week, exercises_n, sets_n and volume (sets counted toward volume; warmups are not), prs, notes. Range via start/end or last_n_days (default 28). Use it to find sessions; get_workout has the sets.",
+      inputSchema: WORKOUTS_SCHEMA,
+      annotations: READ_ONLY,
+    },
+    async (args) => text(await workoutsTable(env, args)),
+  );
+
+  server.registerTool(
+    "get_workout",
+    {
+      title: "One training session",
+      description:
+        "Everything Dial logged for the session(s) on one date (default: the latest). Three tables per session: every set in order (exercise, superset group, set number, weight, reps, flags W/F/E/D/P, time logged, rest_s since the previously logged set, e1rm, counted, pr); plan and result per exercise (planned sets, rep range, target RPE and rest next to what was done); effective sets per muscle. Header lines carry the program version, block week, phase and the session's notes.",
+      inputSchema: WORKOUT_SCHEMA,
+      annotations: READ_ONLY,
+    },
+    async (args) => text(await workoutTable(env, args)),
+  );
+
+  server.registerTool(
+    "get_exercise_history",
+    {
+      title: "Exercise history",
+      description:
+        "One exercise over time, one row per session: date, session, phase, block_week, sets_n, the top set (weight, reps, flags) and its e1rm with the change from the previous session, every counted set as weight x reps, volume, the plan at the time (sets, rep range, RPE), and records. Header lines give the exercise's own notes and which muscles a set counts toward. exercise takes the name or words from it; an ambiguous name returns the candidates. Range via start/end or last_n_days (default 180). include_sets=true adds every set, warmups included.",
+      inputSchema: EXERCISE_SCHEMA,
+      annotations: READ_ONLY,
+    },
+    async (args) => text(await exerciseTable(env, args)),
+  );
+
+  server.registerTool(
+    "get_program",
+    {
+      title: "Current program",
+      description:
+        "The program as written in Dial now: the rotation of workouts and rest days, which slot is next, and for every workout its exercises with working sets, warmup sets, rep range, target RPE, rest and note. Also the designed effective sets a week per muscle, the key lifts, the lifter's notes on the program's exercises, the phases (cut, maintain, bulk) and blocks (runs of a program) with dates, and the program's versions. No parameters. Past sessions keep the plan they ran on; see get_workout.",
+      inputSchema: z.object({}),
+      annotations: READ_ONLY,
+    },
+    async () => text(await programText(env, dialNote(await dialSummary(env)))),
+  );
+
+  server.registerTool(
     "query",
     {
       title: "Read-only SQL",
@@ -196,6 +262,10 @@ export async function previewTool(env: Env, name: string, args: Record<string, u
   if (name === "get_weekly") return weeklyTable(env, WEEKLY_SCHEMA.parse(args));
   if (name === "get_sleep_detail") return sleepDetailTable(env, SLEEP_SCHEMA.parse(args));
   if (name === "get_events") return eventsTable(env, EVENTS_SCHEMA.parse(args));
+  if (name === "get_workouts") return workoutsTable(env, WORKOUTS_SCHEMA.parse(args));
+  if (name === "get_workout") return workoutTable(env, WORKOUT_SCHEMA.parse(args));
+  if (name === "get_exercise_history") return exerciseTable(env, EXERCISE_SCHEMA.parse(args));
+  if (name === "get_program") return programText(env, dialNote(await dialSummary(env)));
   if (name === "query") return runQuery(env, String(args.sql ?? ""));
   throw new Error(`unknown tool ${name}`);
 }
@@ -249,6 +319,20 @@ async function statusText(env: Env): Promise<string> {
       lines.push(`missing_last_30_days: intake ${describeDays(missingIntake)}; weigh-ins ${describeDays(missingWeighin)}`);
     }
   }
+  lines.push("");
+  lines.push("[dial]");
+  const d = await dialSummary(env);
+  if (!d.last_push) lines.push("status: nothing received yet; Dial pushes on its own once its sync target is set on the phone");
+  else {
+    lines.push(`coverage: ${d.first ?? "none"} .. ${d.last ?? "none"}`);
+    lines.push(`last_session: ${d.last ?? "none"}`);
+    lines.push(`last_push_utc: ${d.last_push.at}${d.last_push.app ? ` (Dial ${d.last_push.app})` : ""}`);
+    if (d.last_push.need_n) lines.push(`pending: ${d.last_push.need_n} of ${d.last_push.manifest_n} sessions on the phone have not arrived yet (a backfill in progress, or an interrupted push; they come with the next one)`);
+    if (d.last_push.deletes_held) lines.push(`held: the last push listed ${d.last_push.deletes_held} fewer sessions than are stored; nothing was removed (likely a phone still syncing from iCloud)`);
+    if (d.last_error) lines.push(`last_error: ${d.last_error.at} ${d.last_error.error.slice(0, 300)}`);
+    lines.push(`records: sessions=${d.sessions}, sets=${d.sets}, exercises=${d.exercises}, program=${d.has_plan ? "yes" : "no"}; weights shown in ${d.unit}`);
+    lines.push("note: Dial pushes when a workout is finished or edited, so a gap since last_push_utc with no newer session is normal");
+  }
   return lines.join("\n");
 }
 
@@ -267,24 +351,31 @@ function resolveRange(a: { start?: string | undefined; end?: string | undefined;
   return { start: addDays(today, -(n - 1)), end: today };
 }
 
-const ALL_GROUPS: Record<string, string[]> = { ...MF_GROUPS, ...OURA_GROUPS };
+const ALL_GROUPS: Record<string, string[]> = { ...MF_GROUPS, ...OURA_GROUPS, ...DIAL_GROUPS };
 const OURA_COLS = new Set(Object.values(OURA_GROUPS).flat());
 const MF_COLS = new Set(Object.values(MF_GROUPS).flat());
+const DIAL_COLS = new Set(Object.values(DIAL_GROUPS).flat());
 
-function resolveFields(spec: string | undefined, sources: DailyArgs["sources"]): string[] {
-  const defaults = [...(sources !== "oura" ? MF_DEFAULT_GROUPS : []), ...(sources !== "mf" ? OURA_DEFAULT_GROUPS : [])];
+type Sources = DailyArgs["sources"];
+const wantsMf = (s: Sources) => s === "mf" || s === "both" || s === "all";
+const wantsOura = (s: Sources) => s === "oura" || s === "both" || s === "all";
+const wantsDial = (s: Sources) => s === "dial" || s === "all";
+
+function resolveFields(spec: string | undefined, sources: Sources): string[] {
+  const defaults = [...(wantsMf(sources) ? MF_DEFAULT_GROUPS : []), ...(wantsOura(sources) ? OURA_DEFAULT_GROUPS : []), ...(wantsDial(sources) ? DIAL_DEFAULT_GROUPS : [])];
   const groups = spec ? spec.split(",").map((s) => s.trim()).filter(Boolean) : defaults;
   const cols: string[] = [];
   const add = (c: string) => {
     if (cols.includes(c)) return;
-    if (sources === "oura" && MF_COLS.has(c)) return;
-    if (sources === "mf" && OURA_COLS.has(c)) return;
+    if (!wantsMf(sources) && MF_COLS.has(c)) return;
+    if (!wantsOura(sources) && OURA_COLS.has(c)) return;
+    if (!wantsDial(sources) && DIAL_COLS.has(c)) return;
     cols.push(c);
   };
   for (const g of groups) {
     if (g === "all") Object.values(ALL_GROUPS).flat().forEach(add);
     else if (ALL_GROUPS[g]) ALL_GROUPS[g]!.forEach(add);
-    else if (OURA_COLS.has(g) || MF_COLS.has(g)) add(g);
+    else if (OURA_COLS.has(g) || MF_COLS.has(g) || DIAL_COLS.has(g)) add(g);
     else throw new Error(`Unknown field or group "${g}". Groups: ${Object.keys(ALL_GROUPS).join(", ")}, all`);
   }
   return cols;
@@ -324,7 +415,7 @@ async function dailyTable(env: Env, a: DailyArgs): Promise<string> {
   const rows: Record<string, Value>[] = allDays.map((d) => ({ date: d }));
   const byDate = new Map(rows.map((r) => [r.date as string, r]));
 
-  if (a.sources !== "oura") {
+  if (wantsMf(a.sources)) {
     const m = await mfSummary(env);
     const mfDays = await loadMfDays(env, start, end);
     if (!m.uploads.length) notes.push("macrofactor: no exports ingested yet");
@@ -342,7 +433,13 @@ async function dailyTable(env: Env, a: DailyArgs): Promise<string> {
     for (const d of allDays) Object.assign(byDate.get(d)!, mfRow(mfDays.get(d)));
   }
 
-  if (a.sources !== "mf") {
+  if (wantsDial(a.sources)) {
+    notes.push(dialNote(await dialSummary(env)));
+    const dialDays = await loadDialDays(env, start, end);
+    for (const d of allDays) Object.assign(byDate.get(d)!, dialRow(dialDays.get(d)));
+  }
+
+  if (wantsOura(a.sources)) {
     await ensureFresh(env, end, notes);
     const s = await ouraSummary(env);
     const shift = a.align === "intake_to_night" ? 1 : 0;
@@ -378,7 +475,7 @@ async function dailyTable(env: Env, a: DailyArgs): Promise<string> {
   });
   const out = weekly ? toWeekly(projected, columns, env.WEEK_START) : projected;
   if (weekly) notes.push(`weekly rows (means of numeric columns over days with data, counts for flags; week starts ${env.WEEK_START}); pass granularity=day for daily rows`);
-  const cols = weekly ? columns.filter((c) => !["bedtime_start", "bedtime_end", "oura_utc_offset", "resilience", "targets_source"].includes(c.name)) : columns;
+  const cols = weekly ? columns.filter((c) => !["bedtime_start", "bedtime_end", "oura_utc_offset", "resilience", "targets_source", "train_session", "train_start"].includes(c.name)) : columns;
   notes.unshift(`range ${start}..${end} (${nDays} days), ${out.length} rows, sources=${a.sources}`);
   return render(a.format, notes, cols, out);
 }
@@ -466,16 +563,37 @@ async function weeklyTable(env: Env, a: WeeklyToolArgs): Promise<string> {
     windows: { recentDays: a.recent_days, baselineDays: a.baseline_days, minBaselineDays: DEFAULT_WINDOWS.minBaselineDays },
   });
   const notes = [`weeks ${start}..${end}, ${rows.length} rows, weeks start ${weekStart}, sources=${a.sources}, steps from ${a.steps_source}`];
-  if (a.sources !== "oura") {
+  if (wantsMf(a.sources)) {
     const m = await mfSummary(env);
     notes.push(`macrofactor: data through ${m.data_through ?? "none"}; last export ${m.uploads.find((u) => u.ok)?.received_at ?? "none"} UTC`);
   }
-  if (a.sources !== "mf") {
+  if (wantsOura(a.sources)) {
     const s = await ouraSummary(env);
     notes.push(`oura: data through ${s.data_through ?? "none"}; last sync ${s.last_sync_at ?? "never"} UTC`);
   }
-  notes.push("means are over days with data (n columns say how many); a partial first or last week shows in days_n; hrv_dev_pct/lowhr_dev_pct compare the 7 days ending the week to the 30 days before them");
+  if (wantsDial(a.sources)) {
+    notes.push(dialNote(await dialSummary(env)));
+    notes.push("training: sets_n counts sets; sets_<muscle> are effective sets (fractional); a key lift's e1rm is the week's best and is empty in weeks the lift was not trained");
+  }
+  if (wantsMf(a.sources) || wantsOura(a.sources)) notes.push("means are over days with data (n columns say how many); a partial first or last week shows in days_n; hrv_dev_pct/lowhr_dev_pct compare the 7 days ending the week to the 30 days before them");
   return render(a.format, notes, columns, rows);
+}
+
+async function workoutsTable(env: Env, a: WorkoutsArgs): Promise<string> {
+  const { start, end } = resolveRange(a, 28);
+  const notes = [dialNote(await dialSummary(env))];
+  const { columns, rows } = await workoutsList(env, start, end, await dialUnit(env, a.unit), notes);
+  return render(a.format, notes, columns, rows);
+}
+
+async function workoutTable(env: Env, a: WorkoutArgs): Promise<string> {
+  if (a.date !== undefined && !isIsoDate(a.date)) throw new Error("date must be YYYY-MM-DD");
+  return workoutDetail(env, a.date, await dialUnit(env, a.unit), dialNote(await dialSummary(env)));
+}
+
+async function exerciseTable(env: Env, a: ExerciseArgs): Promise<string> {
+  const { start, end } = resolveRange(a, 180);
+  return exerciseHistory(env, a.exercise, start, end, a.include_sets, await dialUnit(env, a.unit), dialNote(await dialSummary(env)));
 }
 
 async function sleepDetailTable(env: Env, a: SleepArgs): Promise<string> {

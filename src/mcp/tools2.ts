@@ -9,6 +9,7 @@ import { loadMfDays, type MfDayRow } from "../mf/daily.js";
 import { DEFAULT_WINDOWS, mean, min, r1, r2, rolling, rollingMean, sum, trendRate, type Series, type Windows } from "./derived.js";
 import { renderCsv, type Column, type Value } from "./format.js";
 import { guardSql } from "./schema.js";
+import { dialUnit, loadTrainingInput, trainingColumns, trainingWeeks } from "../dial/read.js";
 
 // ------------------------------------------------------------- derived (daily)
 
@@ -53,7 +54,7 @@ export interface WeeklyArgs {
   start: string;
   end: string;
   weekStart: string;
-  sources: "oura" | "mf" | "both";
+  sources: "oura" | "mf" | "dial" | "both" | "all";
   stepsThreshold?: number | undefined;
   stepsSource: "oura" | "health";
   windows: Windows;
@@ -67,8 +68,9 @@ export function weekStartOf(date: string, weekStart: string): string {
 }
 
 export async function weeklyRows(env: Env, a: WeeklyArgs): Promise<{ columns: Column[]; rows: Record<string, Value>[] }> {
-  const wantMf = a.sources !== "oura";
-  const wantOura = a.sources !== "mf";
+  const wantMf = a.sources === "mf" || a.sources === "both" || a.sources === "all";
+  const wantOura = a.sources === "oura" || a.sources === "both" || a.sources === "all";
+  const wantDial = a.sources === "dial" || a.sources === "all";
   const mf = wantMf ? await loadMfDays(env, addDays(a.start, -7), a.end) : new Map<string, MfDayRow>();
   const back = a.windows.recentDays + a.windows.baselineDays;
   const oura = wantOura ? await loadOuraDays(env, addDays(a.start, -back), a.end) : new Map<string, OuraDay>();
@@ -84,6 +86,14 @@ export async function weeklyRows(env: Env, a: WeeklyArgs): Promise<{ columns: Co
   const columns: Column[] = [{ name: "week_start" }, { name: "days_n" }];
   const rows: Record<string, Value>[] = [];
   const first = true;
+  let training = new Map<string, Record<string, Value>>();
+  let trainingCols: string[] = [];
+  if (wantDial) {
+    const unit = await dialUnit(env);
+    const input = await loadTrainingInput(env, a.start, a.end);
+    training = trainingWeeks(input, weeks, (d) => weekStartOf(d, a.weekStart), unit);
+    trainingCols = trainingColumns(input.keyLifts, unit);
+  }
   for (const [ws, days] of weeks) {
     const r: Record<string, Value> = { week_start: ws, days_n: days.length };
     const last = days[days.length - 1]!;
@@ -148,6 +158,7 @@ export async function weeklyRows(env: Env, a: WeeklyArgs): Promise<{ columns: Co
         tz_changes: od.filter((d, i) => i > 0 && od[i - 1]!.utc_offset && d.utc_offset && od[i - 1]!.utc_offset !== d.utc_offset).length,
       });
     }
+    if (wantDial) for (const c of trainingCols) r[c] = training.get(ws)?.[c] ?? null;
     if (first && rows.length === 0) for (const k of Object.keys(r)) if (k !== "week_start" && k !== "days_n") columns.push({ name: k });
     rows.push(r);
   }
